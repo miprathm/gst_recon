@@ -1,0 +1,380 @@
+
+import pandas as pd
+from pathlib import Path
+import numpy as np
+import re
+import pprint
+import sys  # needed for error print in try/except
+
+def find_col(df, names, contains=True, normalizer=None):
+    if isinstance(names, str):
+        names = [names]
+
+    # Normalization function
+    if normalizer is None:
+        def normalizer(x):
+            return str(x).lower().strip()
+
+    cols = list(df.columns)
+    lowered = [normalizer(c) for c in cols]
+    cand_norm = [normalizer(n) for n in names]
+
+    # 1) Exact match first (case-insensitive, stripped, or via normalizer)
+    for n in cand_norm:
+        for i, c in enumerate(lowered):
+            if c == n:
+                return cols[i]
+
+    # 2) Fallback: contains match (case-insensitive), if allowed
+    if contains:
+        for n in cand_norm:
+            for i, c in enumerate(lowered):
+                if n in c:
+                    return cols[i]
+    return None
+
+
+def match_two_dataframes_exact(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    df1_key: str,           # column name in df1 to match on (exact)
+    df2_key: str,           # column name in df2 to match on (exact)
+    df1_serial: str,        # df1 "Sr No" (or any identifier) to export to df2
+    df2_serial: str,        # df2 "Sr No" to export to df1
+    status_col_df1: str = "status",
+    status_col_df2: str = "status",
+    out_match_serial_df1: str = "match_serial_df2",
+    out_match_serial_df2: str = "match_serial_df1",
+    keep_na_keys_as_not_found: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    d1 = df1.copy()
+    d2 = df2.copy()
+
+    if keep_na_keys_as_not_found:
+        d1_na_mask = d1[df1_key].isna()
+        d2_na_mask = d2[df2_key].isna()
+    else:
+        d1_na_mask = pd.Series(False, index=d1.index)
+        d2_na_mask = pd.Series(False, index=d2.index)
+
+    # Build maps: key -> concatenated serials
+    df1_map = (
+        d1.loc[~d1_na_mask, [df1_key, df1_serial]]
+          .groupby(df1_key, dropna=False)[df1_serial]
+          .apply(lambda s: ",".join(s.astype(str)))
+          .to_dict()
+    )
+    df2_map = (
+        d2.loc[~d2_na_mask, [df2_key, df2_serial]]
+          .groupby(df2_key, dropna=False)[df2_serial]
+          .apply(lambda s: ",".join(s.astype(str)))
+          .to_dict()
+    )
+
+    d1[out_match_serial_df1] = ""
+    d1.loc[~d1_na_mask, out_match_serial_df1] = d1.loc[~d1_na_mask, df1_key].map(df2_map).fillna("")
+    d2[out_match_serial_df2] = ""
+    d2.loc[~d2_na_mask, out_match_serial_df2] = d2.loc[~d2_na_mask, df2_key].map(df1_map).fillna("")
+
+    d1[status_col_df1] = np.where(d1[out_match_serial_df1].str.len() > 0, "Match", "Not Found")
+    d2[status_col_df2] = np.where(d2[out_match_serial_df2].str.len() > 0, "Match", "Not Found")
+
+    return d1, d2
+
+
+# -----------------------
+# NEW: tolerance matching
+# -----------------------
+def match_two_dataframes_with_tolerance(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    *,
+    base1: str,          # text base in df1 (no amount)
+    base2: str,          # text base in df2 (no amount)
+    amt1: str,           # numeric amount column in df1
+    amt2: str,           # numeric amount column in df2
+    df1_serial: str,
+    df2_serial: str,
+    tolerance: float = 10.0,
+    status_col_df1: str = "status",
+    status_col_df2: str = "status",
+    out_match_serial_df1: str = "match_serial_df2",
+    out_match_serial_df2: str = "match_serial_df1",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Minimal, clear: match rows when text base matches EXACTLY and |amt1-amt2| <= tolerance.
+    If multiple rows share a base, all counterpart serials within tolerance are joined by commas.
+    """
+    d1 = df1.copy()
+    d2 = df2.copy()
+
+    # Ensure numeric
+    a1 = pd.to_numeric(d1[amt1], errors='coerce').fillna(0.0)
+    a2 = pd.to_numeric(d2[amt2], errors='coerce').fillna(0.0)
+
+    # Pre-group df2 by base for quick candidate lookups
+    grp2 = d2.groupby(base2, dropna=False)
+
+    # Prepare output columns
+    d1[out_match_serial_df1] = ""
+    d2[out_match_serial_df2] = ""
+
+    # For df1 -> attach df2 serials within tolerance on same base
+    matches_for_df2 = {}  # base -> map of df2 index -> list-of-df1-serials (to backfill df2 side)
+    for idx1, row1 in d1.iterrows():
+        key = row1[base1]
+        if pd.isna(key):
+            continue
+        if key not in grp2.groups:
+            continue
+        cand_idx = grp2.groups[key]
+        cand2 = d2.loc[cand_idx]
+        amt1_val = a1.loc[idx1]
+        # pick all df2 rows on that base within tolerance
+        mask = (a2.loc[cand_idx] - amt1_val).abs() <= tolerance
+        cand_ok = cand2.loc[mask]
+        if not cand_ok.empty:
+            ser_list = cand_ok[df2_serial].astype(str).tolist()
+            d1.at[idx1, out_match_serial_df1] = ",".join(ser_list)
+            # Track reverse links to set df2's match_serial_df1 later
+            for idx2 in cand_ok.index:
+                matches_for_df2.setdefault(idx2, []).append(str(row1[df1_serial]))
+
+    # df1 status
+    d1[status_col_df1] = np.where(d1[out_match_serial_df1].str.len() > 0, "Match", "Not Found")
+
+    # Backfill df2's counterpart serials from matches_for_df2
+    for idx2, serials in matches_for_df2.items():
+        d2.at[idx2, out_match_serial_df2] = ",".join(serials)
+
+    # df2 status
+    d2[status_col_df2] = np.where(d2[out_match_serial_df2].str.len() > 0, "Match", "Not Found")
+
+    return d1, d2
+
+
+alnum = re.compile(r'[^0-9A-Z]')
+
+def norm_text(x):
+    if pd.isna(x): return ''
+    return alnum.sub('', str(x).upper())
+
+def round_up_to_multiple(x: np.ndarray, step: float = 0.5) -> np.ndarray:
+    x = np.asarray(x, dtype=float)
+    return np.sign(x) * np.ceil(np.abs(x) / step) * step
+
+def num_to_compact_str(x: float) -> str:
+    s = f"{x:.15g}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+def add_sumif_tax_x2_by_invoice(
+    df: pd.DataFrame,
+    invoice_col: str = 'Invoice Number',
+    cgst_col: str = 'CGST',
+    sgst_col: str = 'SGST',
+    utgst_col: str = 'UTGST',
+    igst_col: str = 'IGST',
+    out_col: str = '__sumif__',
+    multiply_req: bool = True
+) -> pd.DataFrame:
+    df = df.copy()
+
+    def safe_num(col_name: str) -> pd.Series:
+        if col_name in df.columns:
+            return pd.to_numeric(df[col_name], errors='coerce').fillna(0.0)
+        return pd.Series(0.0, index=df.index)
+    
+    cg = safe_num(cgst_col)
+    sg = safe_num(sgst_col)
+    ut = safe_num(utgst_col)
+    ig = safe_num(igst_col)
+
+    tax_total = cg + sg + ut + ig
+
+    inv_sum = tax_total.groupby(df[invoice_col]).transform('sum')
+
+    if multiply_req:
+        df[out_col] = (inv_sum * 2.0).round(2)
+    else:
+        df[out_col] = (inv_sum).round(2)
+    
+    return df
+
+def make_concat_series(
+    df: pd.DataFrame,
+    col_et: str,
+    col_eu: str,
+    col_eh: str,
+    out_step: float = 0.5
+) -> pd.Series:
+    et = (
+        df[col_et].fillna("")
+        .astype(str)
+        .str.slice(2, 12)  # start at 3rd char (0-based index 2), length 10
+    )
+    eu = (
+        df[col_eu].fillna("")
+        .astype(str)
+        .str.replace(r"[^0-9A-Za-z]", "", regex=True)
+        .str.upper()
+    )
+    eh_scaled = df[col_eh].astype(float).fillna(0.0).to_numpy() * 2.0
+    eh_round  = round_up_to_multiple(eh_scaled, step=out_step)
+    eh_text   = pd.Series(eh_round, index=df.index).map(num_to_compact_str)
+
+    return et + "  " + eu + "  " + eh_text
+
+def normalize_invoice(series):
+    s = (
+        series.astype(str)
+        .str.strip()
+        .str.upper()
+    )
+    s = s.apply(lambda x: re.sub(r'[^A-Z0-9]', '', x) if isinstance(x, str) else x)
+    s = s.replace({"NAN": np.nan, "": np.nan})
+    return s
+
+def to_numeric_clean(series):
+    return pd.to_numeric(series, errors="coerce")
+
+# -----------------------
+# NEW: build base (text) without amount — minimal helper
+# -----------------------
+def _build_concat_base(df: pd.DataFrame, col_et: str, col_eu: str) -> pd.Series:
+    """
+    Base = MID(ET,3,10) + '  ' + UPPER(only-alphanumerics(EU))
+    This mirrors the text part of make_concat_series, without the amount.
+    """
+    et = (
+        df[col_et].fillna("")
+        .astype(str)
+        .str.slice(2, 12)
+    )
+    eu = (
+        df[col_eu].fillna("")
+        .astype(str)
+        .str.replace(r"[^0-9A-Za-z]", "", regex=True)
+        .str.upper()
+    )
+    return et + "  " + eu
+
+def main():
+    outdir = Path("output")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    CAND = {
+        'sr'   : ['Sr Number','Sr No','Sr. No','Serial','Sr. No.','S. No.','S No'],
+        'pan'  : ['PAN','PAN NO','PAN NUMBER','PAN of Supplier','Supplier PAN'],
+        'supp_gstin': ['GSTIN OF SUPPLIER','GSTIN of supplier'],
+        'our_gstin' : ['Recipient GSTIN','Our GSTIN','Company GSTIN','GSTIN (Buyer)','GSTIN of recipient'],
+        'inv'  : ['INVOICE NO.','Invoice number'],
+        'inv_date':['Invoice Date','INVOICE DATE','Bill Date','Voucher Date'],
+        'cgst' : ['CGST','Central Tax'],
+        'sgst' : ['SGST','State Tax','State/UT Tax'],
+        'utgst': ['UTGST','UT Tax'],
+        'igst' : ['IGST','Integrated Tax'],
+        'total': ['TOTAL TAX','TOTAL GST','Total Tax','Total GST','Total'],
+        'month': ['Month','MONTH']
+    }
+
+    # === CONFIG ===
+    ACCOUNTS_FILE = '1.AS PER ACCOUNTS.xlsx'
+    GSTR2B_FILE   = '2.AS PER GSTR-2B.xlsx'
+    OUTPUT_FILE   = 'GST_Reco_CA_v1.xlsx'
+
+    TOLERANCE_MAX = 10.0  # total tolerance (₹)
+    
+    # Load inputs
+    acc  = pd.read_excel(ACCOUNTS_FILE, sheet_name='INPUT CREDIT', engine='openpyxl')
+    twoB = pd.read_excel(GSTR2B_FILE, sheet_name='GSTR-2B', engine='openpyxl')
+    
+    # Map columns
+    acc_map  = {k: find_col(acc,  CAND[k]) for k in CAND}
+    TwoB_map = {k: find_col(twoB, CAND[k]) for k in CAND}
+
+    print("Account")
+    pprint.pprint(acc_map)
+    print("2B")
+    pprint.pprint(TwoB_map)
+    
+    # Work on copies
+    df1 = acc.copy()
+    df2 = twoB.copy()
+
+    # Normalize invoice keys with special-character removal
+    df1["__invoice_key__"] = normalize_invoice(df1[acc_map['inv']])
+    df1 = add_sumif_tax_x2_by_invoice(
+        df1,
+        invoice_col="__invoice_key__",
+        cgst_col=acc_map['cgst'],
+        sgst_col=acc_map['sgst'],
+        utgst_col=acc_map['utgst'],
+        igst_col=acc_map['igst']
+    )
+    df1["__concat_formula__"] = make_concat_series(
+        df1, col_et=acc_map['supp_gstin'], col_eu=acc_map['inv'], col_eh="__sumif__", out_step=0.1
+    )
+    # NEW: base text & numeric amount for tolerance match
+    df1["__concat_base__"] = _build_concat_base(df1, col_et=acc_map['supp_gstin'], col_eu=acc_map['inv'])
+    df1["__amount_num__"]  = pd.to_numeric(df1["__sumif__"], errors='coerce').fillna(0.0)
+
+    df2["__invoice_key__"] = normalize_invoice(df2[TwoB_map['inv']])
+    df2 = add_sumif_tax_x2_by_invoice(
+        df2,
+        invoice_col="__invoice_key__",
+        cgst_col=TwoB_map['cgst'],
+        sgst_col=TwoB_map['sgst'],
+        utgst_col=TwoB_map['utgst'],
+        igst_col=TwoB_map['igst'],
+        multiply_req=False   # 2B is already at 100%
+    )
+    df2["__concat_formula__"] = make_concat_series(
+        df2, col_et=TwoB_map['supp_gstin'], col_eu=TwoB_map['inv'], col_eh="__sumif__", out_step=0.1
+    )
+    # NEW: base text & numeric amount for tolerance match
+    df2["__concat_base__"] = _build_concat_base(df2, col_et=TwoB_map['supp_gstin'], col_eu=TwoB_map['inv'])
+    df2["__amount_num__"]  = pd.to_numeric(df2["__sumif__"], errors='coerce').fillna(0.0)
+
+    # --- ORIGINAL exact string match (kept in case you want it) ---
+    # of1, of2 = match_two_dataframes_exact(
+    #     df1, df2,
+    #     df1_key='__concat_formula__',
+    #     df2_key='__concat_formula__',
+    #     df1_serial=acc_map['sr'],
+    #     df2_serial=TwoB_map['sr']
+    # )
+
+    # --- NEW: tolerance-based match on (text base + amount within ±10) ---
+    of1, of2 = match_two_dataframes_with_tolerance(
+        df1, df2,
+        base1="__concat_base__",
+        base2="__concat_base__",
+        amt1="__amount_num__",
+        amt2="__amount_num__",
+        df1_serial=acc_map['sr'],
+        df2_serial=TwoB_map['sr'],
+        tolerance=TOLERANCE_MAX,
+        status_col_df1="status",
+        status_col_df2="status",
+        out_match_serial_df1="match_serial_df2",
+        out_match_serial_df2="match_serial_df1",
+    )
+
+    out_first  = outdir / "first_with_matches.xlsx"
+    out_second = outdir / "second_with_matches.xlsx"
+    try:
+        of1.to_excel(out_first, index=False, engine="openpyxl")
+        of2.to_excel(out_second, index=False, engine="openpyxl")
+    except Exception as e:
+        print(f"Error writing outputs: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    print("✅ Reconciliation completed (PAN/Invoice text + amount tolerance ±₹10).")
+    print(f"→ {out_first}")
+    print(f"→ {out_second}")
+
+
+if __name__ == "__main__":
+    main()
